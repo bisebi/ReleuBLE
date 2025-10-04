@@ -1,204 +1,144 @@
+# main.py
+# Inițializarea sistemului și logica de legătură între BLE, Releu, Senzori și Afișaj.
+
 import bluetooth
+from machine import Pin
+import time
 import struct
-import machine
-from micropython import const
-from utime import sleep_ms
-import ubinascii
+import binascii # Folosit pentru afișarea MAC-ului
 
-# 1. Importul Modulului Auxiliar
-# Asigură-te că fișierul ble_advertising.py (din repo-ul oficial Pico) este prezent pe Pico W
-from ble_advertising import advertising_payload
+# Asigură-te că următoarele fișiere sunt pe placa Pico W:
+# ble_core.py, relay_control.py, dht_sensor.py, display_util.py
+from ble_core import BLEIRQCatcher, RelayBLEService
+from relay_control import Relay # Releul este pe GP15
+from dht_sensor import DHTSensor # DHT22 este pe GP2
+from display_util import OLEDDisplay # OLED este pe I2C (GP4/GP5)
 
-# 2. Definirea UUID-urilor GATT personalizate
-# Service: Identifică serviciul nostru unic de control al releului
-_RELAY_SERVICE_UUID = bluetooth.UUID("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
-# Characteristic: Punctul de date unde clientul va scrie (1 sau 0)
-_RELAY_CHAR_UUID = bluetooth.UUID("6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
+# Pinul Releului (Pinul 20 pe Pico W)
+RELAY_GPIO_PIN = 15
 
-# 3. Constante și Hardware
-# Constante BLE (folosit pentru a specifica proprietățile Characteristic-ei)
-_ADV_PROP_WRITE       = const(0x0008) # Write Without Response (Write Command)
-_ADV_PROP_WRITE_REQ   = const(0x0010) # Write Request (Scriere cu Răspuns)
-# Combinăm flag-urile de scriere
-_RELAY_CHAR_PROPS = const(_ADV_PROP_WRITE | _ADV_PROP_WRITE_REQ) 
+# Inițializarea hardware-ului (obiecte globale)
+ble = bluetooth.BLE()
+ble_irq_handler = BLEIRQCatcher(ble)
+relay_device = Relay(RELAY_GPIO_PIN, initial_state=0)
+dht_sensor = DHTSensor()
+oled_display = OLEDDisplay()
 
-# Numele dispozitivului (scurtat pentru a preveni trunchierea pachetului de advertising)
-_DEV_NAME = 'PicoR'
-
-# Pin-ul GPIO la care este conectat releul
-RELAY_PIN_NUM = 15
-RELAY_PIN = machine.Pin(RELAY_PIN_NUM, machine.Pin.OUT)
-
-# Stare inițială: Releul OPRIT (0)
-relay_state = 0
-RELAY_PIN.value(relay_state)
-
-# 4. Definirea Structurii GATT
-# Structure: Service (UUID), Characteristic (UUID, flags)
-_RELAY_SERVICE = (
-    _RELAY_SERVICE_UUID,
-    (
-        (_RELAY_CHAR_UUID, _RELAY_CHAR_PROPS,),  # Characteristic-a acceptă ambele tipuri de scriere
-    ),
-)
-_GATT_TUPLE = (_RELAY_SERVICE,)
-
-# Variabile globale pentru handler-uri
-conn_handle = None
-# Variabile globale pentru handle-urile Service și Characteristic
-SERVICE_HANDLE = None
-RELAY_CHAR_HANDLE = None 
-
-# --- Funcții de Bază ---
-
-def display_mac_address(ble_obj):
-    """Obține și afișează adresa MAC Bluetooth (BLE) a dispozitivului."""
-    try:
-        addr_type, addr_bytes = ble_obj.config('mac')
-        mac_hex = ubinascii.hexlify(addr_bytes, ':').decode().upper()
-        print(f"Adresa MAC BLE: {mac_hex}")
-        return mac_hex
-    except Exception as e:
-        print(f"Eroare la citirea adresei MAC: {e}")
-        return "MAC Error"
-
-def ble_advertise(ble_obj):
-    """Începe Advertising-ul BLE."""
-    payload = advertising_payload(
-        services=[_RELAY_SERVICE_UUID], 
-        name=_DEV_NAME
-    )
-    ble_obj.gap_advertise(500000, adv_data=payload)
-    print(f"Începe Advertising sub numele: {_DEV_NAME}")
+# Variabilă globală pentru serviciul BLE (pentru a fi accesibilă în main și callback)
+relay_service = None 
 
 
-def ble_irq(event, data):
-    """Handler pentru evenimentele IRQ (Interrupt Request) Bluetooth."""
-    # SERVICE_HANDLE și RELAY_CHAR_HANDLE sunt citite, nu modificate, 
-    # dar le includem pentru claritate și pentru a le face disponibile.
-    global relay_state, conn_handle, SERVICE_HANDLE, RELAY_CHAR_HANDLE 
+def handle_ble_write(conn_handle, attr_handle):
+    """
+    Callback apelat de ble_core.py când primește un eveniment IRQ de scriere (WRITE)
+    pentru o caracteristică (doar Releu în acest caz).
+    """
+    global relay_service 
 
-    if event == const(1):  # _IRQ_CENTRAL_CONNECT (Conexiune stabilită)
-        conn_handle, addr_type, addr = data
-        mac_addr = ubinascii.hexlify(addr, ':').decode().upper()
-        print(f"\n[BLE] Conectat la: {mac_addr}")
-        ble.gap_advertise(None)
+    # Verifică dacă evenimentul este pentru caracteristica releului
+    if attr_handle == relay_service.RELAY_CHAR_HANDLE:
         
-    elif event == const(2):  # _IRQ_CENTRAL_DISCONNECT (Deconectare)
-        conn_handle, addr_type, addr = data
-        print("[BLE] Deconectat. Reîncepe Advertising...")
-        ble_advertise(ble)
-        
-    elif event == const(3):  # _IRQ_GATTS_WRITE (Date scrise către o Characteristic)
-        
-        print("[TRACE] IRQ 3 (WRITE) primit.") 
-        
-        # CORECTARE UNPACKING
-        if len(data) == 3:
-            conn_handle, value_handle, response_needed = data
-            print(f"[DEBUG] IRQ Write data (3 vals): Handle={value_handle}, Response={response_needed}")
-        elif len(data) == 2:
-            conn_handle, value_handle = data
-            response_needed = False
-            print(f"[DEBUG] IRQ Write data (2 vals): Handle={value_handle}")
-        else:
-            print(f"[Eroare IRQ] Format de date necunoscut: {data}")
-            return
-        
-        # 💡 NOUA LOGICĂ DE VERIFICARE A HANDLE-ULUI
-        handle_to_read = -1
-        
-        if value_handle == RELAY_CHAR_HANDLE:
-            # Cazul standard: Handle-ul IRQ se potrivește cu Handle-ul Characteristic (10 == 10)
-            handle_to_read = RELAY_CHAR_HANDLE
-            print(f"[DEBUG] Characteristic Handles: Primite={value_handle}, Așteptate={RELAY_CHAR_HANDLE} (OK)")
+        # 1. Citește datele trimise de aplicația Android (b'\x01' sau b'\x00')
+        try:
+            raw_value = ble.gatts_read(relay_service.RELAY_CHAR_HANDLE)
             
-        elif SERVICE_HANDLE is not None and value_handle == SERVICE_HANDLE:
-            # Cazul special/bug firmware: IRQ se declanșează pe Handle-ul Serviciului (9), dar citim din Handle-ul Caracteristicii (10)
-            handle_to_read = RELAY_CHAR_HANDLE
-            print(f"[AVERTISMENT] IRQ primit pe Handle Serviciu ({SERVICE_HANDLE}). Se citește din Handle Caracteristică dedus ({RELAY_CHAR_HANDLE}).")
-        
-        else:
-            print(f"[EROARE HANDLE] IRQ Handle ({value_handle}) nu se potrivește cu Serviciu ({SERVICE_HANDLE}) sau Caracteristică ({RELAY_CHAR_HANDLE}).")
-            return
-
-
-        if handle_to_read != -1:
-            try:
-                # Citirea valorii (ne așteptăm la un singur octet: 0x00 sau 0x01)
-                # Folosim handle-ul dedus (10), chiar dacă IRQ a venit pe 9
-                value = ble.gatts_read(handle_to_read)
+            if raw_value and len(raw_value) > 0:
+                new_state = raw_value[0]
+                print(f"[BLE] Valoare primită (RAW): {raw_value}")
                 
-                print(f"[BLE] Valoare primită (RAW): {value}") 
+                # 2. Setează starea releului
+                if relay_device.set_state(new_state):
+                    # 3. Trimite notificare înapoi (pentru sincronizare UI în Android)
+                    relay_service._ble.gatts_notify(conn_handle, relay_service.RELAY_CHAR_HANDLE, raw_value)
+                    
+                    # 4. Actualizează afișajul OLED imediat
+                    conn_status = True if ble_irq_handler.conn_handle else False
+                    oled_display.show_status(
+                        dht_sensor.get_temperature(), 
+                        dht_sensor.get_humidity(), 
+                        relay_device.get_state(), 
+                        conn_status
+                    )
                 
-                # 'B' (unsigned char/octet), citim valoarea (0 sau 1)
-                new_state = struct.unpack('<B', value)[0] 
-                
-                if new_state in [0, 1]:
-                    print(f"[BLE] Valoare prelucrată: {new_state}") 
-
-                    if new_state != relay_state:
-                        relay_state = new_state
-                        RELAY_PIN.value(relay_state)
-                        status = "ON" if relay_state == 1 else "OFF"
-                        print(f"[RELEU] Stare schimbată: {status} (Pin GP{RELAY_PIN_NUM})")
-                    else:
-                        status = "ON" if relay_state == 1 else "OFF"
-                        print(f"[RELEU] Valoare primită, dar starea (curentă: {status}) nu s-a schimbat.")
-
-                else:
-                    print(f"[RELEU] Valoare nerecunoscută pentru releu (trebuie 0 sau 1): {new_state}")
-
-            except Exception as e:
-                print(f"[Eroare FATALĂ în Try Block] Citire/Scriere Characteristică: {e}")
-                
-# --- Bucla Principală de Execuție ---
-if __name__ == "__main__":
-    # 1. Inițializare Bluetooth
-    ble = bluetooth.BLE()
-    ble.active(True)
-    ble.irq(ble_irq) # Setarea funcției de gestionare a evenimentelor
-
-    # 2. Afișează Adresa MAC
-    display_mac_address(ble)
-    
-    # 3. Crearea Structurii GATT și capturarea handle-urilor
-    service_handles = ble.gatts_register_services(_GATT_TUPLE)
-    
-    # Debugging: Afișăm structura completă
-    print(f"[DEBUG] Service Handles RAW: {service_handles}")
-    
-    # DEDUCȚIE HANDLE-URI:
-    if len(service_handles) > 0 and len(service_handles[0]) > 0:
-        # Cazul special: ((9,),) -> Handle Serviciu este 9.
-        if len(service_handles[0]) == 1 and isinstance(service_handles[0][0], int):
-            SERVICE_HANDLE = service_handles[0][0] # 9
-            RELAY_CHAR_HANDLE = SERVICE_HANDLE + 1 # 10 (Deducem)
-            print(f"[DEBUG] Handle extras prin deducție (H_Serv + 1): {RELAY_CHAR_HANDLE}")
-        else:
-            # Logică de fallback pentru alte structuri (păstrată pentru compatibilitate)
-            try:
-                # Încercare 1: Accesare simplă ((service_handle, char_handle),)
-                SERVICE_HANDLE = service_handles[0][0]
-                RELAY_CHAR_HANDLE = service_handles[0][1]
-                print(f"[DEBUG] Handle extras presupunând structura: SERVICE={SERVICE_HANDLE}, CHAR={RELAY_CHAR_HANDLE}")
-            except IndexError as e:
-                print(f"[Eroare Fatală la Handle] Nu s-a putut extrage handle-ul caracteristicii din structura complexă: {e}")
-                SERVICE_HANDLE = -1
-                RELAY_CHAR_HANDLE = -1
-    else:
-        print("[Eroare Fatală la Handle] service_handles este gol sau structură nevalidă.")
-        SERVICE_HANDLE = -1
-        RELAY_CHAR_HANDLE = -1
+        except Exception as e:
+            print(f"[Eroare FATALĂ la scriere] Nu s-a putut citi sau acționa releul: {e}")
             
-    print(f"[GATT] Handle Serviciu: {SERVICE_HANDLE}, Handle Caracteristică: {RELAY_CHAR_HANDLE}")
-
-    # 4. Pornește Advertising
-    ble_advertise(ble)
-
-    print("\n[INFO] Aștept conexiunea BLE...")
     
-    # 5. Bucla de Menținere a Programului
+def main():
+    """Funcția principală de execuție a programului."""
+    global relay_service 
+
+    # REZOLVARE ERROARE: Asigură-te că BLE este activ și stabil
+    ble.active(False) # Dezactivează pentru a curăța starea veche
+    time.sleep_ms(100)
+    ble.active(True) # Activează din nou
+    print("[BLE] Modul reinițializat și activat.")
+
+    # Aici inițializăm serviciul GATT după ce BLE este activ și stabil
+    relay_service = RelayBLEService(ble)
+
+
+    # Afișează adresa MAC pentru debug
+    mac_addr = binascii.hexlify(ble.config('mac')[1], ':').decode().upper()
+    print(f"Adresa MAC BLE: {mac_addr}")
+
+    # Setează callback-ul de scriere pentru IRQ handler
+    ble_irq_handler.on_write_callback = handle_ble_write
+
+    # Reclame (Advertising) începe automat la inițializare
+    ble.gap_advertise(100_000, adv_data=ble_irq_handler._adv_payload)
+    print("[INFO] Aștept conexiunea BLE...")
+
+    # Variabile pentru bucla principală
+    last_dht_read = 0
+    # Senzorul DHT22 necesită minim 2 secunde între citiri. Folosim 10s pentru eficiență.
+    DHT_READ_INTERVAL = 10 
+    
+    # Afișaj inițial
+    oled_display.show_status(0.0, 0.0, 0, False) 
+
+
+    # Buclează la nesfârșit
     while True:
-        # Menține programul activ.
-        sleep_ms(100)
+        current_time = time.time()
+        
+        # 1. Citirea Senzorului DHT22 (la intervale regulate)
+        if current_time - last_dht_read >= DHT_READ_INTERVAL:
+            
+            # Citirea datelor (stochează ultima citire reușită intern)
+            temp_celsius, humidity_percent = dht_sensor.read_data()
+            
+            # 2. Actualizare BLE (Trimite Notificări)
+            conn_status = ble_irq_handler.conn_handle
+            if conn_status is not None:
+                # Funcție care scrie valorile pe GATT și trimite notificările
+                relay_service.update_measurement(conn_status, temp_celsius, humidity_percent)
+            
+            # 3. Actualizare Afișaj OLED
+            oled_display.show_status(
+                temp_celsius, 
+                humidity_percent, 
+                relay_device.get_state(), 
+                conn_status is not None # True dacă e conectat, False altfel
+            )
+            
+            last_dht_read = current_time
+        
+        time.sleep_ms(100) # O mică pauză pentru a nu bloca CPU-ul
+
+
+if __name__ == "__main__":
+    try:
+        # Setează payload-ul de advertising (mutat aici pentru a folosi _RELAY_SERVICE_UUID)
+        from ble_advertising import advertising_payload
+        _RELAY_SERVICE_UUID = bluetooth.UUID("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
+        adv_services = [_RELAY_SERVICE_UUID] # Adaugă UUID-ul serviciului principal
+        ble_irq_handler._adv_payload = advertising_payload(
+            name="PicoR", services=adv_services
+        )
+        
+        main()
+    except KeyboardInterrupt:
+        print("Program oprit.")
+        oled_display.clear()
+        ble.active(False) # Dezactivează BLE la oprire
